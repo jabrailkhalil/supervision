@@ -1,0 +1,74 @@
+name: Compare geometry matching against develop
+on:
+  push:
+    branches: [verify/geometry-3362-dec24]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'jabrailkhalil/supervision'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [develop, candidate]
+    env:
+      CI: 'true'
+      MPLBACKEND: Agg
+      BASE: c25ee590c7836aace125947d55087db43b03968b
+      TREE: 05c77b0f181e721f692eb2be46bdd00885b6ceae
+      VERSION: ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the exact source tree
+        run: |
+          test "$(git rev-parse HEAD^)" = "$BASE"
+          if [ "$VERSION" = develop ]; then
+            git checkout --detach "$BASE"
+            test "$(git write-tree)" = 9f11e4238df4f37bd044b930b054f87daf172ef5
+          else
+            git rm .github/workflows/geometry.yml
+            test "$(git write-tree)" = "$TREE"
+            git diff --cached --check "$BASE"
+          fi
+          git diff --exit-code
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Install project
+        run: |
+          python -m pip install uv
+          uv sync --group dev --group docs --extra metrics
+      - name: Test full suite
+        run: uv run pytest --cov=supervision -q --junitxml="$RUNNER_TEMP/results.xml"
+      - name: Check rounding and the example from the documentation
+        if: matrix.version == 'candidate' && !cancelled()
+        run: |
+          uv run python - <<'PY'
+          from pathlib import Path
+          import numpy as np
+          import supervision as sv
+          def box(x):
+              return sv.Detections(xyxy=np.array([[0,0,x,1]],dtype=float),class_id=np.array([0]))
+          for val,expected in [(0.50000001,1),(0.5000001,0)]:
+              assert len(sv.match_detections(box(1),box(2),iou_threshold=val,use_shared_geometry=True)[0])==expected
+          page=Path("docs/metrics/match_detections.md").read_text()
+          example=page.split("## Matching masks and oriented boxes")[1].split("```python")[1].split("```")[0]
+          exec(compile(example,"match_detections.md","exec"))
+          PY
+      - name: Repository hooks
+        if: "!cancelled()"
+        run: |
+          uv run pre-commit run --all-files
+          git diff --exit-code
+          if [ "$VERSION" = candidate ]; then test "$(git write-tree)" = "$TREE"; fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: results-${{ matrix.version }}
+          path: ${{ runner.temp }}/results.xml
+          retention-days: 3
