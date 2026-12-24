@@ -1,0 +1,50 @@
+name: Compare oriented box precision
+on:
+  push:
+    branches: [verify/corner-precision-3362]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'jabrailkhalil/supervision'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [c25ee590c7836aace125947d55087db43b03968b, a62992b8633e537b3ca392d5b895ef26f7abcf68]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Compare one square with itself in both dtypes
+        run: |
+          python -m pip install uv
+          uv sync --group dev --group docs --extra metrics
+          uv run python - <<'PY'
+          import inspect
+          import numpy as np
+          import supervision as sv
+          from supervision.config import ORIENTED_BOX_COORDINATES
+          from supervision.detection.overlap.matching import _greedy_match
+          scores=np.array([[0.7],[0.7+1e-10]],dtype=np.float64)
+          assert scores[0].astype(np.float32)==scores[1].astype(np.float32)
+          assert list(_greedy_match(scores,np.where(scores>=0.5)))==[(1,0)]
+          assert np.finfo(np.longdouble).nmant>np.finfo(np.float64).nmant
+          for dt in (np.int64,np.longdouble):
+            for x in (0,2**53):
+              corners=np.array([[[x,0],[x+1,0],[x+1,1],[x,1]]],dtype=dt)
+              assert corners[0,1,0]-corners[0,0,0]==1
+              iou=sv.oriented_box_iou_batch(corners,corners)[0,0]
+              print(dt,x,'iou',iou)
+              if 'use_shared_geometry' in inspect.signature(sv.match_detections).parameters:
+                d=sv.Detections(xyxy=np.array([[x,0,x+1,1]]),class_id=np.array([0]),data={ORIENTED_BOX_COORDINATES:corners})
+                pairs=sv.match_detections(d,d,use_shared_geometry=True)[0].tolist()
+                print('matched',pairs)
+                assert pairs==[[0,0]], pairs
+              assert iou==1, iou
+          PY
