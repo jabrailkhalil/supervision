@@ -1,74 +1,69 @@
-name: Compare geometry matching against develop
+name: Compare oriented box inputs on develop and the resolved PR
 on:
   push:
-    branches: [verify/geometry-3362-dec27]
+    branches: [verify/shared-geometry-inputs-dec27]
 permissions:
   contents: read
 jobs:
-  verify:
+  compare:
     if: github.repository == 'jabrailkhalil/supervision'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
         version: [develop, candidate]
-    env:
-      CI: 'true'
-      MPLBACKEND: Agg
-      BASE: 4beca78537d454c981cc095cf365548ef169436c
-      TREE: 05e70685dc1bd3bf3d34970cf6c2677e71e26ef6
-      VERSION: ${{ matrix.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: 6cb506ff4a9e529f923a5e0966d34cee6d977e03
           fetch-depth: 2
           persist-credentials: false
-      - name: Verify the exact source tree
-        run: |
-          test "$(git rev-parse HEAD^)" = "$BASE"
-          if [ "$VERSION" = develop ]; then
-            git checkout --detach "$BASE"
-            test "$(git write-tree)" = faf154d42f8bc2f67c93983c18d9af79835d228f
-          else
-            git rm .github/workflows/geometry.yml
-            test "$(git write-tree)" = "$TREE"
-            git diff --cached --check "$BASE"
-          fi
-          git diff --exit-code
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: '3.11'
-      - name: Install project
+      - name: Check physical shape, precision and greedy order
+        env:
+          VERSION: ${{ matrix.version }}
         run: |
+          if [ "$VERSION" = develop ]; then
+            git checkout --detach 4beca78537d454c981cc095cf365548ef169436c
+            test "$(git write-tree)" = faf154d42f8bc2f67c93983c18d9af79835d228f
+          else
+            git rm .github/workflows/geometry.yml
+            test "$(git write-tree)" = "05e70685dc1bd3bf3d34970cf6c2677e71e26ef6"
+          fi
           python -m pip install uv
           uv sync --group dev --group docs --extra metrics
-      - name: Test full suite
-        run: uv run pytest --cov=supervision -q --junitxml="$RUNNER_TEMP/results.xml"
-      - name: Check rounding and the example from the documentation
-        if: matrix.version == 'candidate' && !cancelled()
-        run: |
           uv run python - <<'PY'
-          from pathlib import Path
           import numpy as np
-          import supervision as sv
-          def box(x):
-              return sv.Detections(xyxy=np.array([[0,0,x,1]],dtype=float),class_id=np.array([0]))
-          for val,expected in [(0.50000001,1),(0.5000001,0)]:
-              assert len(sv.match_detections(box(1),box(2),iou_threshold=val,use_shared_geometry=True)[0])==expected
-          page=Path("docs/metrics/match_detections.md").read_text()
-          example=page.split("## Matching masks and oriented boxes")[1].split("```python")[1].split("```")[0]
-          exec(compile(example,"match_detections.md","exec"))
+          import os, supervision as sv
+          from supervision.config import ORIENTED_BOX_COORDINATES as corners_key
+          from supervision.detection.overlap._dispatch import detection_iou
+          from supervision.detection.overlap.matching import _greedy_match
+          candidate=os.environ["VERSION"]=="candidate"
+          class CustomLength(np.ndarray):
+              def __len__(self): return 0
+          def case(label, t, dtype, subclass=False):
+              a=np.array([[[t,0],[t+1,0],[t+1,1],[t,1]]],dtype=np.int64).astype(dtype)
+              if subclass: a=a.view(CustomLength)
+              assert a.shape==(1,4,2) and a[0,1,0]-a[0,0,0]==1
+              d=sv.Detections(xyxy=np.array([[t,0,t+1,1]],dtype=np.int64),class_id=np.array([0]),data={corners_key:a})
+              iou=detection_iou(d,d)
+              pairs=sv.match_detections(d,d,class_agnostic=True,use_shared_geometry=True)[0].tolist() if candidate else None
+              print(label,'shape',iou.shape,'IoU',iou.tolist(),'shared pairs',pairs)
+              if label in ['origin','int64','ordinary']:
+                  np.testing.assert_array_equal(iou, [[1.0]])
+                  if candidate: assert pairs==[[0,0]]
+              if candidate: assert bool(pairs)==bool(iou.size and iou[0,0]>=0.5)
+          case('ordinary',0,np.float32)
+          case('origin',0,np.longdouble)
+          case('int64',2**53,np.int64)
+          case('custom_length',0,np.float32,True)
+          if np.finfo(np.longdouble).nmant>np.finfo(np.float64).nmant:
+              case('extended',2**53,np.longdouble)
+          scores=np.array([[0.7],[0.7+1e-10]],dtype=np.float64)
+          assert scores[0].astype(np.float32)==scores[1].astype(np.float32)
+          assert list(_greedy_match(scores,np.where(scores>=0.5)))==[(1,0)]
+          print("greedy order retained")
           PY
-      - name: Repository hooks
-        if: "!cancelled()"
-        run: |
-          uv run pre-commit run --all-files
-          git diff --exit-code
-          if [ "$VERSION" = candidate ]; then test "$(git write-tree)" = "$TREE"; fi
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always()
-        with:
-          name: results-${{ matrix.version }}
-          path: ${{ runner.temp }}/results.xml
-          retention-days: 3
