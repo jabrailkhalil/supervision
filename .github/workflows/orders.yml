@@ -1,0 +1,43 @@
+name: Check detection order on four masks
+on:
+  push:
+    branches: [verify/mask-order-study]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: roboflow/supervision
+          ref: c8f18c06243e546de2df092fb53b2d05620bccc7
+          path: original
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: a75162a091c03bedbb6cc3f1b4275351c388fbb9
+          path: proposed
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.11'
+      - run: python -m pip install ./original
+      - name: Compare default matching, masks and fallback
+        env:
+          MPLBACKEND: Agg
+        run: |
+          for version in original proposed; do
+            export PYTHONPATH="$PWD/$version/src"
+            git -C "$version" rev-parse HEAD
+            python -c 'import os, supervision as s; print(s.__file__); assert s.__file__.startswith(os.environ["PYTHONPATH"] + "/")'
+            if [ "$version" = original ]; then
+              python order_check.py
+            else
+              python order_check.py --candidate
+            fi
+          done
